@@ -41,6 +41,16 @@ def speed_test_result_marker_matches(
     return legacy_value is not None and stored_marker == str(legacy_value)
 
 
+class SpeedTestStartUnavailable(RuntimeError):
+    """The controller does not expose the speed-test commands to this API key."""
+
+    def __init__(self):
+        super().__init__(
+            "UniFi rejected the API-key speed test commands. Enable Automatic "
+            "Speed Test in UniFi Network → Settings → Internet to keep collecting results."
+        )
+
+
 class UniFiOSAPI:
     """API client for hardware consoles and self-hosted UniFi OS Server."""
 
@@ -90,6 +100,7 @@ class UniFiOSAPI:
         json: Any = None,
         params: Dict[str, Any] | None = None,
         timeout=(10, 30),
+        expected_statuses=(),
     ) -> Response:
         """Make a synchronous request intended for an HA executor job."""
         url = f"{self.url}{path}"
@@ -100,7 +111,10 @@ class UniFiOSAPI:
         except HTTPError as err:
             actual_url = getattr(getattr(err, "response", None), "url", None)
             response_text = getattr(getattr(err, "response", None), "text", "")
-            _LOGGER.error(
+            log = _LOGGER.error
+            if err.response is not None and err.response.status_code in expected_statuses:
+                log = _LOGGER.debug
+            log(
                 "HTTP error for %s: %s - actual URL: %s - response: %s",
                 url,
                 err,
@@ -192,7 +206,7 @@ class UniFiOSAPI:
         attempts: List[Tuple[str, Dict[str, Any]]] = []
 
         # 1) Newer firmwares: explicit speedtest endpoint
-        payload = {"interface_name": interface_name} if interface_name else {}
+        payload = {"cmd": "speedtest", "interface_name": interface_name} if interface_name else {}
         attempts.append((f"/proxy/network/api/s/{site_internal}/cmd/devmgr/speedtest", payload))
 
         # 2) Legacy form: POST to cmd/devmgr with {"cmd":"speedtest"}
@@ -208,9 +222,13 @@ class UniFiOSAPI:
         ))
         
         last_error: Optional[Exception] = None
+        missing_commands = 0
         for path, payload in attempts:
             try:
-                resp = self._request(self.session.post, path, json=payload, timeout=(10, 45))
+                resp = self._request(
+                    self.session.post, path, json=payload, timeout=(10, 45),
+                    expected_statuses=(400, 401, 403, 404, 405),
+                )
                 try:
                     result = resp.json()
                 except Exception:
@@ -229,11 +247,19 @@ class UniFiOSAPI:
             except Exception as e:
                 last_error = e
                 status = getattr(getattr(e, 'response', None), 'status_code', None)
+                if status == 404 and "/api/s/" in path:
+                    try:
+                        if e.response.json().get("meta", {}).get("msg") == "api.err.NotFound":
+                            missing_commands += 1
+                    except (ValueError, AttributeError):
+                        pass
                 if status not in (400, 401, 403, 404, 405):
                     raise
                 _LOGGER.debug(f"Speedtest endpoint {path} failed (status: {status}), trying next")
                 continue
 
+        if missing_commands == 2:
+            raise SpeedTestStartUnavailable() from last_error
         if last_error:
             raise last_error
         return {"result": "failed"}
@@ -432,7 +458,8 @@ class UniFiOSAPI:
                 name = it.get("name") or it.get("ifname")
                 if not name:
                     continue
-                up = bool(it.get("up", it.get("link_state", it.get("active", False))))
+                link_state = it.get("up", it.get("link_state", it.get("active")))
+                up = bool(link_state)
                 ip = it.get("ip") or it.get("ip_address") or None
                 
                 # Additional info to determine if WAN is truly active
@@ -455,7 +482,8 @@ class UniFiOSAPI:
                 )
                 
                 status_map[name] = {
-                    "up": up, 
+                    "up": up,
+                    "link_down": link_state in (False, 0, "down"),
                     "ip": ip,
                     "speed": speed,
                     "full_duplex": full_duplex,

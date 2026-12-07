@@ -14,6 +14,7 @@ from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, Sen
 
 from .const import DOMAIN, INTEGRATION_NAME, CONF_SCHEDULE_INTERVAL, CONF_ENABLE_SCHEDULING, CONF_POLLING_INTERVAL, CONF_ENABLE_MULTI_WAN, CONF_HAS_ADMIN, CONF_RUN_SPEEDTEST_ON_STARTUP
 from .api import (
+    SpeedTestStartUnavailable,
     UniFiOSAPI,
     speed_test_result_marker,
     speed_test_result_marker_matches,
@@ -69,11 +70,12 @@ async def async_setup_entry(
             if speed_test_tracker.observe_results(speed_test_data):
                 await speed_test_tracker.async_save()
             
-            try:
-                wan_status = await hass.async_add_executor_job(api.get_wan_status_map)
-                hass.data[DOMAIN][f"{config_entry.entry_id}_wan_status"] = wan_status
-            except Exception as e:
-                _LOGGER.debug(f"Could not update WAN status map: {e}")
+            if enable_multi_wan and speed_test_data.get("wan_interfaces"):
+                try:
+                    wan_status = await hass.async_add_executor_job(api.get_wan_status_map)
+                    hass.data[DOMAIN][f"{config_entry.entry_id}_wan_status"] = wan_status
+                except Exception as e:
+                    _LOGGER.debug(f"Could not update WAN status map: {e}")
             
             return speed_test_data
             
@@ -184,6 +186,11 @@ async def async_setup_entry(
                 _post_test_refreshes(),
                 f"{DOMAIN} post-speedtest refreshes",
             )
+
+        except SpeedTestStartUnavailable as err:
+            _LOGGER.warning("Scheduled speed test failed: %s", err)
+            speed_test_tracker.record_failure(automated=True, reason=str(err))
+            await speed_test_tracker.async_save()
 
         except Exception as e:
             error_str = str(e).lower()
@@ -303,28 +310,6 @@ async def async_setup_entry(
     if enable_multi_wan:
         _LOGGER.info("UniFi OS Multi-WAN enabled - sensors will appear after first speed test")
 
-        # Initialize empty WAN status map, will be populated by coordinator updates
-        wan_status_map = {}
-        hass.data[DOMAIN][f"{config_entry.entry_id}_wan_status"] = {}
-        
-        # Fetch WAN status in background to avoid blocking startup
-        async def _fetch_wan_status_background():
-            """Fetch WAN status map in background."""
-            try:
-                wan_status_map = await hass.async_add_executor_job(api.get_wan_status_map)
-                hass.data[DOMAIN][f"{config_entry.entry_id}_wan_status"] = wan_status_map
-                _LOGGER.debug(f"WAN status map fetched: {wan_status_map}")
-                for iface, status in wan_status_map.items():
-                    _LOGGER.debug(f"  Interface {iface}: up={status.get('up')}, ip={status.get('ip')}, speed={status.get('speed')}, rx_bytes={status.get('rx_bytes')}, tx_bytes={status.get('tx_bytes')}, is_active={status.get('is_active')}")
-            except Exception as e:
-                _LOGGER.debug(f"Failed to get WAN status map: {e}")
-        
-        config_entry.async_create_background_task(
-            hass,
-            _fetch_wan_status_background(),
-            f"{DOMAIN} sensor WAN status",
-        )
-
         # Helper to create multi-wan sensors for a given interface
         def _create_multiwan_sensors(interface_name: str, wan_group: str, ordinal_index: int) -> list[SensorEntity]:
             key = _wan_key(interface_name, wan_group)
@@ -352,34 +337,14 @@ async def async_setup_entry(
             if not interface_name:
                 return False  # Don't create sensors for unknown interfaces
             
-            st = wan_status_map.get(interface_name)
-            
-            # If we have status map data, use it
-            if st:
-                # Use the is_active flag if available (considers link, IP, speed, and traffic)
-                if "is_active" in st:
-                    return st["is_active"]
-                
-                # Fallback to old logic: Only create sensor if WAN has link up AND valid IP
-                if st.get('up') and (st.get('ip') and not str(st.get('ip')).startswith('0.') ):
-                    return True
+            wan_status_map = hass.data[DOMAIN].get(f"{config_entry.entry_id}_wan_status", {})
+            if wan_status_map.get(interface_name, {}).get("link_down"):
                 return False
-            
-            # No status map data - check if this WAN has actual speedtest results
-            # Find this WAN in coordinator data and check if it has real data
-            if coordinator_data and isinstance(coordinator_data, dict):
-                wan_interfaces = coordinator_data.get('wan_interfaces', [])
-                for wan in wan_interfaces:
-                    wan_iface = wan.get('interface_name') or wan.get('interface')
-                    if wan_iface == interface_name:
-                        # Check if it has actual speedtest data (not None/null and not 0)
-                        download = wan.get('download')
-                        upload = wan.get('upload')
-                        # Only create sensor if it has real speed test data (non-zero values)
-                        if (download is not None and download > 0) or (upload is not None and upload > 0):
-                            return True
-                        return False
-            
+
+            for wan in (coordinator.data or {}).get("wan_interfaces", []):
+                if (wan.get("interface_name") or wan.get("interface")) == interface_name:
+                    return (wan.get("download") or 0) > 0 or (wan.get("upload") or 0) > 0
+
             # Unknown status and no speedtest data - don't create to be safe
             return False
 
@@ -866,22 +831,7 @@ class UniFiSpeedTestSensorMultiWAN(CoordinatorEntity, SensorEntity):
             # If we can't get status map, assume available to avoid hiding legitimate WANs
             return True
         
-        # Check if this WAN interface is active
-        st = wan_status_map.get(self._interface_name)
-        if not st:
-            # Unknown status - assume available to avoid hiding legitimate WANs
-            return True
-        
-        # Use the is_active flag if available (considers link, IP, speed, and traffic)
-        if "is_active" in st:
-            return st["is_active"]
-        
-        # Fallback: Active when link is up AND IP is present (not 0.x.x.x)
-        if st.get('up') and (st.get('ip') and not str(st.get('ip')).startswith('0.')):
-            return True
-        
-        # WAN is inactive/unassigned - mark as unavailable
-        return False
+        return not wan_status_map.get(self._interface_name, {}).get("link_down", False)
 
     @property
     def suggested_display_precision(self) -> int | None:
@@ -946,8 +896,8 @@ class SpeedTestRunsSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def state(self) -> StateType:
-        """Return the total number of speed test attempts."""
-        return self._tracker.total_attempts
+        """Return the total number of successful speed test runs."""
+        return self._tracker.successful_runs
 
     @property
     def unit_of_measurement(self) -> str:
@@ -968,6 +918,7 @@ class SpeedTestRunsSensor(CoordinatorEntity, SensorEntity):
     def extra_state_attributes(self) -> dict:
         """Return additional state attributes."""
         return {
+            "total_attempts": self._tracker.total_attempts,
             "successful_runs": self._tracker.successful_runs,
             "failed_runs": self._tracker.failed_runs,
             "success_rate": self._tracker.success_rate,

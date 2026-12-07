@@ -3,11 +3,12 @@ import asyncio
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.components.button import ButtonEntity
 
 from .const import DOMAIN, INTEGRATION_NAME, CONF_ENABLE_MULTI_WAN, DEFAULT_ENABLE_MULTI_WAN
-from .api import UniFiOSAPI
+from .api import SpeedTestStartUnavailable, UniFiOSAPI
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,34 +30,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     created_keys: set[str] = set()
 
     if enable_multi_wan and coordinator and coordinator.data and isinstance(coordinator.data, dict):
-        # Get cached WAN status map to avoid blocking call
-        wan_status_map = hass.data.get(DOMAIN, {}).get(f"{entry.entry_id}_wan_status", {})
-        
-        # If not cached yet, fetch in background without blocking
-        if not wan_status_map:
-            async def _fetch_wan_status():
-                try:
-                    status_map = await hass.async_add_executor_job(api.get_wan_status_map)
-                    hass.data[DOMAIN][f"{entry.entry_id}_wan_status"] = status_map
-                except Exception as e:
-                    _LOGGER.debug(f"Could not get WAN status map: {e}")
-            entry.async_create_background_task(
-                hass,
-                _fetch_wan_status(),
-                f"{DOMAIN} button WAN status",
-            )
-
-        def _is_active(iface: str) -> bool:
-            """Check if WAN interface is active."""
-            st = wan_status_map.get(iface)
-            if not st:
-                return True  # Assume active if no status info
-            return bool(st.get('up') and st.get('ip') and not str(st.get('ip')).startswith('0.'))
+        wan_status_map = hass.data[DOMAIN].get(f"{entry.entry_id}_wan_status", {})
 
         for wan in coordinator.data.get('wan_interfaces', []):
             iface = wan.get('interface_name') or wan.get('interface')
             group = str(wan.get('wan_networkgroup') or 'WAN')
-            if iface and _is_active(iface):
+            if iface and not wan_status_map.get(iface, {}).get("link_down"):
                 key = f"{iface}_{group}"
                 if key not in created_keys:
                     created_keys.add(key)
@@ -78,16 +57,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             # Get WAN status from cached data instead of making blocking API call
             wan_status_map = hass.data.get(DOMAIN, {}).get(f"{entry.entry_id}_wan_status", {})
             
-            def _is_active_listener(iface: str) -> bool:
-                st = wan_status_map.get(iface)
-                if not st:
-                    return True
-                return bool(st.get('up') and st.get('ip') and not str(st.get('ip')).startswith('0.'))
-            
             for wan in data.get('wan_interfaces', []):
                 iface = wan.get('interface_name') or wan.get('interface')
                 group = str(wan.get('wan_networkgroup') or 'WAN')
-                if not iface or not _is_active_listener(iface):
+                if not iface or wan_status_map.get(iface, {}).get("link_down"):
                     continue
                 key = f"{iface}_{group}"
                 if key not in created_keys:
@@ -135,6 +108,8 @@ class StartSpeedTestAllButton(ButtonEntity):
                     f"{DOMAIN} button speedtest refreshes",
                 )
                 
+        except SpeedTestStartUnavailable as err:
+            raise HomeAssistantError(str(err)) from err
         except Exception as e:
             _LOGGER.error(f"Failed to start speed test: {e}")
             raise
@@ -175,6 +150,8 @@ class StartSpeedTestWanButton(ButtonEntity):
                     f"{DOMAIN} button speedtest refreshes {self._iface}",
                 )
                 
+        except SpeedTestStartUnavailable as err:
+            raise HomeAssistantError(str(err)) from err
         except Exception as e:
             _LOGGER.error(f"Failed to start speed test for {self._iface}: {e}")
             raise

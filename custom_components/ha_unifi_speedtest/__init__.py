@@ -127,20 +127,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         enable_multi_wan,
     )
     
-    # Test connection in background to avoid blocking startup
-    async def _test_connection_background():
-        """Test connection in background without blocking startup."""
-        ok = await hass.async_add_executor_job(api.test_connection)
-        if not ok:
-            _LOGGER.error("Failed to validate UniFi OS connection with provided API key")
-    
-    # Schedule background connection test without waiting for it
-    entry.async_create_background_task(
-        hass,
-        _test_connection_background(),
-        f"{DOMAIN} connection test",
-    )
-
     # Store the API instance
     hass.data[DOMAIN][entry.entry_id] = api
     _LOGGER.info("API instance stored in hass.data.")

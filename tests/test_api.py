@@ -95,7 +95,11 @@ class UniFiOSSpeedTestTests(unittest.TestCase):
 
         self.assertEqual("ok", result["meta"]["rc"])
         self.assertEqual(2, self.api._request.call_count)
-        second_call = self.api._request.call_args_list[1]
+        first_call, second_call = self.api._request.call_args_list
+        self.assertEqual(
+            {"cmd": "speedtest", "interface_name": "eth4"},
+            first_call.kwargs["json"],
+        )
         self.assertEqual(
             "/proxy/network/api/s/default/cmd/devmgr",
             second_call.args[1],
@@ -133,6 +137,55 @@ class UniFiOSSpeedTestTests(unittest.TestCase):
             "/proxy/network/v2/api/site/default/speedtest",
             attempted_paths,
         )
+
+    def test_network_command_not_found_preserves_future_starts_and_polling(self):
+        response = api.Response()
+        response.status_code = 404
+        response._content = b'{"meta":{"rc":"error","msg":"api.err.NotFound"}}'
+        fallback = api.Response()
+        fallback.status_code = 404
+
+        self.api._request = Mock(side_effect=[
+            api.HTTPError(response=response),
+            api.HTTPError(response=response),
+            api.HTTPError(response=fallback),
+            FakeResponse({"meta": {"rc": "ok"}}),
+            FakeResponse({"data": []}),
+        ])
+
+        with self.assertRaises(api.SpeedTestStartUnavailable):
+            self.api.start_speed_test()
+        self.assertEqual("ok", self.api.start_speed_test("eth4")["meta"]["rc"])
+        self.assertEqual([], self.api.get_speed_test_status()["wan_interfaces"])
+        self.assertEqual(5, self.api._request.call_count)
+
+    def test_generic_not_found_does_not_disable_future_starts(self):
+        response = api.Response()
+        response.status_code = 404
+        error = api.HTTPError(response=response)
+        self.api._request = Mock(side_effect=[
+            error, error, error, FakeResponse({"meta": {"rc": "ok"}}),
+        ])
+
+        with self.assertRaises(api.HTTPError):
+            self.api.start_speed_test()
+        self.assertEqual("ok", self.api.start_speed_test()["meta"]["rc"])
+
+    def test_wan_status_distinguishes_link_down_from_unknown(self):
+        self.api._request = Mock(return_value=FakeResponse({"data": [{
+            "type": "udm",
+            "if_table": [
+                {"name": "eth4", "link_state": "down"},
+                {"name": "eth1", "up": True},
+                {"name": "ppp0"},
+            ],
+        }]}))
+
+        status = self.api.get_wan_status_map()
+
+        self.assertTrue(status["eth4"]["link_down"])
+        self.assertFalse(status["eth1"]["link_down"])
+        self.assertFalse(status["ppp0"]["link_down"])
 
     def test_empty_device_list_returns_empty_wan_status(self):
         self.api._request = Mock(side_effect=[FakeResponse({"data": []})])

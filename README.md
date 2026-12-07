@@ -151,7 +151,7 @@ UniFi OS normally serves its local API over HTTPS. Disabling certificate verific
 | Local hostname with a trusted certificate matching that hostname | `https://unifi.local` | On |
 | Local IP with a trusted certificate that includes the IP address | `https://192.168.1.1` | On |
 
-Do not use `http://192.168.1.1`. Keep `https://` in the URL even when **Verify SSL** is disabled.
+Enter the scheme, hostname or IP, and port used by your local UniFi OS server. If your server is configured to serve the local API over HTTP, enter its `http://` URL. Prefer HTTPS where available because HTTP sends the API key unencrypted.
 
 ### Setup Steps
 
@@ -198,7 +198,7 @@ For single WAN setups or self-hosted UniFi OS Server, sensors use clean naming:
 - **UniFi Speed Test Ping** (ms)
 
 ### Common Sensors (All Setups)
-- **Speed Test Runs**: Track total number of speed tests performed
+- **Speed Test Runs**: Count acknowledged starts and newly observed controller-run tests. Attempts and failures are available in the sensor attributes.
 - **API Health**: Monitor integration connection status and rate limiting
 
 ### 🏷️ Sensor Attributes
@@ -366,7 +366,11 @@ entities:
 - Verify the controller is accessible from Home Assistant
 - Check firewall settings allow connections
 - Disable "Verify SSL" when connecting by local IP with the default self-signed certificate
-- Keep using `https://`; disabling verification does not enable plain HTTP
+- Use the scheme and port configured on the local endpoint
+
+**UniFi rejects API-key speed test commands**:
+
+This has been reported on UniFi Network 11.1.61. Result polling continues when the controller rejects the start commands. Enable **Automatic Speed Test** in **UniFi Network → Settings → Internet** to have the console run tests. You can turn off **Enable Automatic Speed Tests** in the integration options to stop Home Assistant from requesting additional tests.
 
 **No Speed Test Data / No Sensors Appear**:
 - Ensure at least one speed test has been run on your controller

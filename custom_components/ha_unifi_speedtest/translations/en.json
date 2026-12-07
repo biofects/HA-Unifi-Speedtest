@@ -3,7 +3,7 @@
       "step": {
         "user": {
           "title": "Setup UniFi Speed Test",
-          "description": "Connect to a UniFi OS console or self-hosted UniFi OS Server using a local API key. Legacy standalone Network Application controllers are not supported.",
+          "description": "Connect to a UniFi OS console or self-hosted UniFi OS Server using a local API key. Enter the local URL with the scheme and port your server uses (usually HTTPS). Legacy standalone Network Application controllers are not supported.",
           "data": {
             "url": "UniFi OS URL",
             "api_key": "Local UniFi OS API Key",
