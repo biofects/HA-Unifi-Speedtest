@@ -44,9 +44,9 @@ def speed_test_result_marker_matches(
 class SpeedTestStartUnavailable(RuntimeError):
     """The controller does not expose the speed-test commands to this API key."""
 
-    def __init__(self):
+    def __init__(self, message=None):
         super().__init__(
-            "UniFi rejected the API-key speed test commands. Enable Automatic "
+            message or "UniFi rejected the API-key speed test commands. Enable Automatic "
             "Speed Test in UniFi Network → Settings → Internet to keep collecting results."
         )
 
@@ -101,11 +101,21 @@ class UniFiOSAPI:
         params: Dict[str, Any] | None = None,
         timeout=(10, 30),
         expected_statuses=(),
+        allow_redirects: bool = True,
     ) -> Response:
         """Make a synchronous request intended for an HA executor job."""
         url = f"{self.url}{path}"
         try:
-            response = method(url, json=json, params=params, timeout=timeout)
+            response = method(
+                url, json=json, params=params, timeout=timeout,
+                allow_redirects=allow_redirects,
+            )
+            if not allow_redirects and 300 <= response.status_code < 400:
+                raise SpeedTestStartUnavailable(
+                    f"UniFi redirected the speed test request (HTTP {response.status_code}). "
+                    "Configure the integration with the direct UniFi OS URL, "
+                    "including its HTTPS scheme and port if applicable."
+                )
             response.raise_for_status()
             return response
         except HTTPError as err:
@@ -228,6 +238,7 @@ class UniFiOSAPI:
                 resp = self._request(
                     self.session.post, path, json=payload, timeout=(10, 45),
                     expected_statuses=(400, 401, 403, 404, 405),
+                    allow_redirects=False,
                 )
                 try:
                     result = resp.json()
@@ -349,20 +360,24 @@ class UniFiOSAPI:
                 "multi_wan_enabled": True,
             }
 
-        # Keep last record per (interface_name, wan_networkgroup)
-        latest: Dict[Tuple[str, str], dict] = {}
-        entries_sorted = sorted(entries, key=lambda e: e.get("time", 0))
+        # Keep the newest valid record per WAN group across interface changes.
+        latest: dict[str, dict] = {}
+        entries_sorted = sorted(entries, key=lambda e: self._safe_float(e.get("time")) or 0)
         
         for e in entries_sorted:
             iface = e.get("interface_name") or e.get("interface") or e.get("ifname") or "unknown"
             group = e.get("wan_networkgroup") or e.get("wan_group") or "WAN"
-            key = (iface, group)
-            latest[key] = {
+            download = self._safe_float(e.get("download_mbps", e.get("xput_down")))
+            upload = self._safe_float(e.get("upload_mbps", e.get("xput_up")))
+            ping = self._safe_float(e.get("latency_ms", e.get("speedtest_ping")))
+            if download == upload == ping == 0:
+                continue
+            latest[str(group).upper()] = {
                 "interface_name": iface,
                 "wan_networkgroup": group,
-                "download": self._safe_float(e.get("download_mbps", e.get("xput_down"))),
-                "upload": self._safe_float(e.get("upload_mbps", e.get("xput_up"))),
-                "ping": self._safe_float(e.get("latency_ms", e.get("speedtest_ping"))),
+                "download": download,
+                "upload": upload,
+                "ping": ping,
                 "timestamp": self._format_timestamp(e.get("time")),
                 "status": e.get("status_text", e.get("status", "completed")),
                 "id": e.get("id"),
@@ -372,7 +387,7 @@ class UniFiOSAPI:
 
         # Determine primary WAN
         primary_key = None
-        for k, v in latest.items():
+        for v in wan_list:
             if str(v.get("wan_networkgroup")).upper() == "WAN":
                 primary_key = f"{v['interface_name']}_{v['wan_networkgroup']}"
                 break

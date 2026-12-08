@@ -75,83 +75,74 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         )
 
 
-class StartSpeedTestAllButton(ButtonEntity):
+class StartSpeedTestButton(ButtonEntity):
+    """Start a manual speed test and track its outcome."""
+
+    async def _async_start_speed_test(self, interface_name: str | None = None) -> None:
+        entry_data = self.hass.data[DOMAIN]
+        tracker = entry_data.get(f"{self._entry.entry_id}_tracker")
+        if tracker:
+            tracker.record_attempt(automated=False)
+
+        try:
+            await self.hass.async_add_executor_job(self._api.start_speed_test, interface_name)
+        except Exception as err:
+            if tracker:
+                tracker.record_failure(automated=False, reason=str(err))
+                await tracker.async_save()
+            if isinstance(err, SpeedTestStartUnavailable):
+                raise HomeAssistantError(str(err)) from err
+            raise
+
+        if tracker:
+            tracker.record_success(automated=False)
+            await tracker.async_save()
+
+        coordinator = entry_data.get(f"{self._entry.entry_id}_coordinator")
+        if coordinator:
+            async def _post_refreshes():
+                for delay in (10, 30, 60, 120):
+                    await asyncio.sleep(delay)
+                    await coordinator.async_request_refresh()
+
+            self._entry.async_create_background_task(
+                self.hass,
+                _post_refreshes(),
+                f"{DOMAIN} button speedtest refreshes",
+            )
+
+
+class StartSpeedTestAllButton(StartSpeedTestButton):
     """Button to start speed test on all WAN interfaces."""
-    
+
     def __init__(self, api: UniFiOSAPI, entry: ConfigEntry):
-        """Initialize the button."""
         self._api = api
         self._entry = entry
         self._attr_name = f"{INTEGRATION_NAME} Run Speedtest (All WANs)"
         self._attr_unique_id = f"{DOMAIN}_button_speedtest_all_{entry.entry_id}"
         self._attr_icon = "mdi:speedometer"
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, f"unifi_speedtest_{entry.entry_id}")},
+            "name": INTEGRATION_NAME,
+            "manufacturer": "UniFi",
+        }
 
     async def async_press(self) -> None:
-        """Handle the button press."""
-        _LOGGER.info("Button pressed: Start speedtest for all WANs")
-        try:
-            await self.hass.async_add_executor_job(self._api.start_speed_test)
-            _LOGGER.info("Speed test started successfully")
-            
-            # Trigger coordinator refreshes to show results quickly
-            coordinator = self.hass.data[DOMAIN].get(f"{self._entry.entry_id}_coordinator")
-            if coordinator:
-                async def _post_refreshes():
-                    """Refresh coordinator at intervals after test starts."""
-                    for t in (10, 30, 60, 120):
-                        await asyncio.sleep(t)
-                        _LOGGER.debug(f"Button-triggered refresh after {t}s")
-                        await coordinator.async_request_refresh()
-                self._entry.async_create_background_task(
-                    self.hass,
-                    _post_refreshes(),
-                    f"{DOMAIN} button speedtest refreshes",
-                )
-                
-        except SpeedTestStartUnavailable as err:
-            raise HomeAssistantError(str(err)) from err
-        except Exception as e:
-            _LOGGER.error(f"Failed to start speed test: {e}")
-            raise
+        """Start a test on all WAN interfaces."""
+        await self._async_start_speed_test()
 
 
-class StartSpeedTestWanButton(ButtonEntity):
+class StartSpeedTestWanButton(StartSpeedTestButton):
     """Button to start speed test on a specific WAN interface."""
-    
+
     def __init__(self, api: UniFiOSAPI, entry: ConfigEntry, interface_name: str, wan_group: str):
-        """Initialize the button."""
         self._api = api
         self._entry = entry
         self._iface = interface_name
-        self._group = wan_group
         self._attr_name = f"{INTEGRATION_NAME} Run Speedtest ({wan_group} - {interface_name})"
         self._attr_unique_id = f"{DOMAIN}_button_speedtest_{entry.entry_id}_{interface_name}_{wan_group}"
         self._attr_icon = "mdi:speedometer"
 
     async def async_press(self) -> None:
-        """Handle the button press."""
-        _LOGGER.info(f"Button pressed: Start speedtest for {self._group} ({self._iface})")
-        try:
-            await self.hass.async_add_executor_job(self._api.start_speed_test, self._iface)
-            _LOGGER.info(f"Speed test started successfully for {self._iface}")
-            
-            # Trigger coordinator refreshes to show results quickly
-            coordinator = self.hass.data[DOMAIN].get(f"{self._entry.entry_id}_coordinator")
-            if coordinator:
-                async def _post_refreshes():
-                    """Refresh coordinator at intervals after test starts."""
-                    for t in (10, 30, 60, 120):
-                        await asyncio.sleep(t)
-                        _LOGGER.debug(f"Button-triggered refresh after {t}s for {self._iface}")
-                        await coordinator.async_request_refresh()
-                self._entry.async_create_background_task(
-                    self.hass,
-                    _post_refreshes(),
-                    f"{DOMAIN} button speedtest refreshes {self._iface}",
-                )
-                
-        except SpeedTestStartUnavailable as err:
-            raise HomeAssistantError(str(err)) from err
-        except Exception as e:
-            _LOGGER.error(f"Failed to start speed test for {self._iface}: {e}")
-            raise
+        """Start a test on this WAN interface."""
+        await self._async_start_speed_test(self._iface)

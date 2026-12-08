@@ -645,7 +645,15 @@ class UniFiSpeedTestSensor(CoordinatorEntity, SensorEntity):
         data = self.coordinator.data or {}
         interfaces = data.get("wan_interfaces", [])
 
-        value = interfaces[0].get(self._data_key) if interfaces else data.get(self._data_key)
+        primary_key = data.get("primary_wan")
+        primary = next(
+            (
+                wan for wan in interfaces
+                if f"{wan.get('interface_name')}_{wan.get('wan_networkgroup')}" == primary_key
+            ),
+            interfaces[0] if interfaces else data,
+        )
+        value = primary.get(self._data_key)
         _LOGGER.debug(f"Getting state for {self._name}: {value}")
         return value
 

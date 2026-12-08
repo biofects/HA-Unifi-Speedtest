@@ -109,6 +109,40 @@ class UniFiOSSpeedTestTests(unittest.TestCase):
             second_call.kwargs["json"],
         )
 
+    def test_start_reports_redirect_without_following_it(self):
+        self.api.url = "http://unifi.example"
+        redirect = api.Response()
+        redirect.status_code = 301
+        redirect.headers["Location"] = "https://unifi.example/"
+        self.api.session.post = Mock(return_value=redirect)
+
+        with self.assertRaisesRegex(api.SpeedTestStartUnavailable, "HTTP 301.*HTTPS"):
+            self.api.start_speed_test("eth4")
+
+        self.api.session.post.assert_called_once()
+        self.assertFalse(self.api.session.post.call_args.kwargs["allow_redirects"])
+
+    def test_latest_valid_result_survives_a_wan_interface_change(self):
+        self.api._request = Mock(return_value=FakeResponse({"data": [
+            {"interface_name": "eth4", "wan_networkgroup": "WAN", "time": 3000,
+             "download_mbps": 900, "upload_mbps": 100, "latency_ms": 5},
+            {"interface_name": "ppp0", "wan_networkgroup": "WAN", "time": 1000,
+             "download_mbps": 500, "upload_mbps": 50, "latency_ms": 12},
+            {"interface_name": "eth4", "wan_networkgroup": "WAN", "time": 4000,
+             "download_mbps": "0", "upload_mbps": 0, "latency_ms": 0},
+            {"interface_name": "eth5", "wan_networkgroup": "WAN2", "time": 2000,
+             "xput_down": 950, "xput_up": 100, "speedtest_ping": 5},
+        ]}))
+
+        status = self.api.get_speed_test_status()
+
+        self.assertEqual("eth4_WAN", status["primary_wan"])
+        self.assertEqual(2, status["total_interfaces"])
+        self.assertEqual(
+            {"eth4": 900, "eth5": 950},
+            {wan["interface_name"]: wan["download"] for wan in status["wan_interfaces"]},
+        )
+
     def test_raises_when_no_endpoint_acknowledges_command(self):
         self.api._request = Mock(
             side_effect=[
